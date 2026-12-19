@@ -83,7 +83,14 @@ async def amain() -> int:
     ap.add_argument("--username", default="admin")
     ap.add_argument("--password", default="")
     ap.add_argument("--facility", default="ENHN Facility")
+    ap.add_argument("--log", default="",
+                    help="append all output to this file (avoids PS pipe issues)")
     a = ap.parse_args()
+
+    if a.log:
+        _lf = open(a.log, "a", encoding="utf-8")
+        sys.stdout = _lf
+        sys.stderr = _lf
 
     try:
         await ensure_database()

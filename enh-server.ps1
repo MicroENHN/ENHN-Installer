@@ -119,6 +119,7 @@ $redisExe = Join-Path $Root 'runtime\redis\redis-server.exe'
 $blog   = Join-Path $logs 'bootstrap.log'
 $pyQ    = '"' + $py + '"'
 $di     = '"' + (Join-Path $Root 'backend\scripts\db_init.py') + '"'
+$diRaw  = Join-Path $Root 'backend\scripts\db_init.py'
 $blogQ  = '"' + $blog + '"'
 $beDir  = Join-Path $Root 'backend'
 
@@ -144,17 +145,17 @@ if ($dbType -eq 'local') {
   }
   # ---------- database init — single python process ----------
   # db_init.py does CREATE DATABASE (asyncpg) + alembic + admin bootstrap
-  # in-process. One cmd /c call per stage — no fragile PS child chains.
-  $cp = Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -PassThru `
-        -WorkingDirectory $beDir `
-        -ArgumentList ('/d /c ' + $pyQ + ' ' + $di + ' --create-only >> ' + $blogQ + ' 2>&1')
-  if (-not $cp.WaitForExit(120000)) {
-    try { $cp.Kill() } catch {}
-    Log 'db-init ensure timed out after 120s - see bootstrap.log'
-  } elseif ($cp.ExitCode -eq 0) {
+  # in-process. Direct `&` call on python.exe — no cmd.exe, no pipes,
+  # no Start-Process (all three hang on some client machines).
+  Push-Location $beDir
+  try {
+    & $py $diRaw --create-only --log $blog
+    $cpRc = $LASTEXITCODE
+  } finally { Pop-Location }
+  if ($cpRc -eq 0) {
     Log 'database ready'
   } else {
-    Log "db-init ensure failed rc=$($cp.ExitCode) - see bootstrap.log (continuing)"
+    Log "db-init ensure failed rc=$cpRc - see bootstrap.log (continuing)"
   }
 } else {
   Log "remote database $dbHost`:$dbPort/$dbName - skipping local postgres"
@@ -180,19 +181,16 @@ if (-not (Test-Path $flag)) {
     Log 'admin password generated -> data\admin-credentials.txt'
   }
   Log 'running migrations + admin bootstrap ...'
-  $mi = '/d /c ' + $pyQ + ' ' + $di + ' --migrate --bootstrap --username "' + $au +
-        '" --password "' + $ap + '" --facility "' + $fac + '" >> ' + $blogQ + ' 2>&1'
-  $cp2 = Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -PassThru `
-         -WorkingDirectory $beDir `
-         -ArgumentList $mi
-  if (-not $cp2.WaitForExit(900000)) {
-    try { $cp2.Kill() } catch {}
-    Log 'db-init timed out after 900s - see bootstrap.log'
-  } elseif ($cp2.ExitCode -eq 0) {
+  Push-Location $beDir
+  try {
+    & $py $diRaw --migrate --bootstrap --username $au --password $ap --facility $fac --log $blog
+    $cp2Rc = $LASTEXITCODE
+  } finally { Pop-Location }
+  if ($cp2Rc -eq 0) {
     'ok' | Set-Content $flag -Encoding ASCII
     Log 'bootstrap complete'
   } else {
-    Log "db-init failed rc=$($cp2.ExitCode) - see bootstrap.log"
+    Log "db-init failed rc=$cp2Rc - see bootstrap.log"
   }
 }
 
