@@ -37,19 +37,22 @@ function Fail($m) { Log "ERROR: $m"; exit 1 }
 # Returns exit code, -1 on spawn failure, -2 on timeout.
 function Invoke-Hidden([string]$cmdline, [string]$workdir, [int]$timeoutSec) {
   try {
+    Log "spawn via WMI: $($cmdline.Substring(0, [Math]::Min(90, $cmdline.Length)))..."
     $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
       CommandLine = $cmdline; CurrentDirectory = $workdir }
+    Log "WMI Create returned=$($r.ReturnValue) pid=$($r.ProcessId)"
     if ($r.ReturnValue -ne 0 -or -not $r.ProcessId) { return -1 }
     $deadline = (Get-Date).AddSeconds($timeoutSec)
     while ((Get-Date) -lt $deadline) {
       $p = Get-Process -Id $r.ProcessId -ErrorAction SilentlyContinue
-      if (-not $p) { return 0 }          # exited; assume success-ish (log has detail)
-      if ($p.HasExited) { return $p.ExitCode }
+      if (-not $p) { Log "child $($r.ProcessId) exited"; return 0 }
+      if ($p.HasExited) { Log "child $($r.ProcessId) exited rc=$($p.ExitCode)"; return $p.ExitCode }
       Start-Sleep -Milliseconds 500
     }
     try { Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    Log "child $($r.ProcessId) timed out after ${timeoutSec}s - killed"
     return -2
-  } catch { return -1 }
+  } catch { Log "Invoke-Hidden error: $_"; return -1 }
 }
 
 $cfgPath = Join-Path $data 'server.json'
@@ -168,8 +171,10 @@ if ($dbType -eq 'local') {
   # db_init.py does CREATE DATABASE (asyncpg) + alembic + admin bootstrap
   # in-process. Spawned via WMI (detached, self-logging) — immune to the
   # Start-Process/&/pipe hangs seen on some client machines.
+  Log 'stage: db-init ensure'
   $pyCli = '"' + $py + '" "' + $diRaw + '" --create-only --log "' + $blog + '"'
   $cpRc = Invoke-Hidden $pyCli $beDir 180
+  Log "stage: db-init ensure rc=$cpRc"
   if ($cpRc -eq 0) {
     Log 'database ready'
   } else {
@@ -199,9 +204,11 @@ if (-not (Test-Path $flag)) {
     Log 'admin password generated -> data\admin-credentials.txt'
   }
   Log 'running migrations + admin bootstrap ...'
+  Log 'stage: migrations + bootstrap'
   $miCli = '"' + $py + '" "' + $diRaw + '" --migrate --bootstrap --username "' + $au +
         '" --password "' + $ap + '" --facility "' + $fac + '" --log "' + $blog + '"'
   $cp2Rc = Invoke-Hidden $miCli $beDir 900
+  Log "stage: migrations + bootstrap rc=$cp2Rc"
   if ($cp2Rc -eq 0) {
     'ok' | Set-Content $flag -Encoding ASCII
     Log 'bootstrap complete'
