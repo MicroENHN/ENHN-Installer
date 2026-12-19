@@ -3,10 +3,24 @@
 # PS 5.1 compatible.
 param([string]$Root = (Split-Path $PSScriptRoot -Parent))
 
-# Single orchestrator instance — prevents concurrent initdb/alembic races
-# when the tray, autostart and a manual run overlap.
-$orchMutex = New-Object System.Threading.Mutex($false, 'Local\ENHN_ServerOrchestrator')
-if (-not $orchMutex.WaitOne(0)) { exit 0 }
+# Single orchestrator instance — PID-file lock that self-heals.
+# (A hung/killed run must not block retries forever: stale or dead-PID
+# locks are taken over automatically.)
+$dataDirEarly = Join-Path (Split-Path $PSScriptRoot -Parent) 'data'
+New-Item -ItemType Directory -Force -Path $dataDirEarly -ErrorAction SilentlyContinue | Out-Null
+$lockFile = Join-Path $dataDirEarly 'server.lock'
+try {
+  if (Test-Path $lockFile) {
+    $old = (Get-Content $lockFile -Raw -ErrorAction SilentlyContinue)
+    $oldPid = 0; $oldTs = [datetime]::MinValue
+    if ($old -match '(\d+)') { $oldPid = [int]$Matches[1] }
+    if ($old -match '(\d{4}-\d{2}-\d{2}T[\d:.]+)') { try { $oldTs = [datetime]::Parse($Matches[1]) } catch {} }
+    $alive = $oldPid -gt 0 -and [bool](Get-Process -Id $oldPid -ErrorAction SilentlyContinue)
+    $fresh = $oldTs -ne [datetime]::MinValue -and ((Get-Date) - $oldTs).TotalMinutes -lt 30
+    if ($alive -and $fresh) { exit 0 }   # live orchestrator owns the lock
+  }
+  "$PID $(Get-Date -Format o)" | Out-File $lockFile -Encoding ascii -Force
+} catch {}
 
 $ErrorActionPreference = 'Continue'
 $Root = (Resolve-Path $Root).Path
@@ -208,4 +222,5 @@ if ($redisOn -and -not $workerUp) {
 }
 
 Log 'enh-server.ps1 done'
+try { Remove-Item $lockFile -Force -ErrorAction SilentlyContinue } catch {}
 exit 0
