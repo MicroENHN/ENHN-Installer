@@ -194,5 +194,18 @@ if (-not (Test-Port $port)) {
   Log "api already listening on :$port"
 }
 
+# ---------- background worker (arq — scheduled jobs: retention,
+# national sync, AI campaigns; needs redis) ----------
+$workerUp = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'arq' -and $_.CommandLine -like "*$Root*" }
+if ($redisOn -and -not $workerUp) {
+  Log 'starting arq worker ...'
+  Start-Process -FilePath $py -WindowStyle Hidden -WorkingDirectory (Join-Path $Root 'backend') `
+    -ArgumentList @('-m','arq','app.worker.WorkerSettings') `
+    -RedirectStandardOutput (Join-Path $logs 'worker.out.log') `
+    -RedirectStandardError  (Join-Path $logs 'worker.err.log')
+  Log 'worker process launched'
+}
+
 Log 'enh-server.ps1 done'
 exit 0
