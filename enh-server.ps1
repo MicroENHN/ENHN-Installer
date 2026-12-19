@@ -22,6 +22,16 @@ try {
   "$PID $(Get-Date -Format o)" | Out-File $lockFile -Encoding ascii -Force
 } catch {}
 
+# First-run monitor: live progress bar + log window (only until bootstrap done).
+$bootFlag = Join-Path $dataDirEarly 'bootstrapped.flag'
+$consolePs1 = Join-Path $PSScriptRoot 'enh-console.ps1'
+if ((-not (Test-Path $bootFlag)) -and (Test-Path $consolePs1)) {
+  try {
+    Start-Process powershell.exe -ArgumentList @(
+      '-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$consolePs1`"",'-Root',"`"$Root`"")
+  } catch {}
+}
+
 $ErrorActionPreference = 'Continue'
 $Root = (Resolve-Path $Root).Path
 $data  = Join-Path $Root 'data'
