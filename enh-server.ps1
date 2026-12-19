@@ -101,6 +101,13 @@ $pgb = Join-Path $Root 'runtime\postgres\bin'
 $pgdata = Join-Path $data 'pg'
 $redisExe = Join-Path $Root 'runtime\redis\redis-server.exe'
 
+# ---------- db_init helpers (used by local + remote paths) ----------
+$blog   = Join-Path $logs 'bootstrap.log'
+$pyQ    = '"' + $py + '"'
+$di     = '"' + (Join-Path $Root 'backend\scripts\db_init.py') + '"'
+$blogQ  = '"' + $blog + '"'
+$beDir  = Join-Path $Root 'backend'
+
 # ---------- local postgres ----------
 if ($dbType -eq 'local') {
   if (-not (Test-Path (Join-Path $pgdata 'PG_VERSION'))) {
@@ -121,33 +128,20 @@ if ($dbType -eq 'local') {
     if ($LASTEXITCODE -ne 0) { Fail 'pg_ctl start failed - see logs\postgres.log' }
     Log 'postgres started'
   }
-  # ensure database exists — run via cmd /c redirection: avoids PS5.1
-  # Start-Process stream-redirect quirks that can stall on some machines.
-  $env:PGPASSWORD = $dbPass
-  $cdb = Join-Path $pgb 'createdb.exe'
-  $cOut = Join-Path $logs 'createdb.out.log'
-  $cErr = Join-Path $logs 'createdb.err.log'
-  $created = $false
-  foreach ($try in 1..2) {
-    try {
-      $inner = '"' + $cdb + '" -h ' + $dbHost + ' -p ' + $dbPort + ' -U ' + $dbUser + ' ' + $dbName +
-               ' >"' + $cOut + '" 2>"' + $cErr + '"'
-      $cp = Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -PassThru `
-            -ArgumentList ('/d /c "' + $inner + '"')
-      if ($cp.WaitForExit(30000)) {
-        if ($cp.ExitCode -eq 0) { $created = $true; break }
-        # non-zero: db may already exist — verify by connecting
-        & (Join-Path $pgb 'psql.exe') -h $dbHost -p $dbPort -U $dbUser -d $dbName -tAc 'select 1' 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { $created = $true; break }
-      } else {
-        try { $cp.Kill() } catch {}
-        Log "createdb timed out (attempt $try) - retrying"
-        Start-Sleep -Seconds 3
-      }
-    } catch { Log "createdb attempt $try error: $_" }
+  # ---------- database init — single python process ----------
+  # db_init.py does CREATE DATABASE (asyncpg) + alembic + admin bootstrap
+  # in-process. One cmd /c call per stage — no fragile PS child chains.
+  $cp = Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -PassThru `
+        -WorkingDirectory $beDir `
+        -ArgumentList ('/d /c ' + $pyQ + ' ' + $di + ' --create-only >> ' + $blogQ + ' 2>&1')
+  if (-not $cp.WaitForExit(120000)) {
+    try { $cp.Kill() } catch {}
+    Log 'db-init ensure timed out after 120s - see bootstrap.log'
+  } elseif ($cp.ExitCode -eq 0) {
+    Log 'database ready'
+  } else {
+    Log "db-init ensure failed rc=$($cp.ExitCode) - see bootstrap.log (continuing)"
   }
-  if ($created) { Log 'database ready' } else { Log 'createdb failed - see createdb.err.log' }
-  Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue
 } else {
   Log "remote database $dbHost`:$dbPort/$dbName - skipping local postgres"
 }
@@ -162,41 +156,30 @@ if ($redisOn -and (Test-Path $redisExe) -and -not (Test-Port 6379)) {
 # ---------- first-run schema + admin bootstrap ----------
 $flag = Join-Path $data 'bootstrapped.flag'
 if (-not (Test-Path $flag)) {
-  $blog = Join-Path $logs 'bootstrap.log'
-  Log 'running alembic upgrade head ...'
-  Push-Location (Join-Path $Root 'backend')
-  try {
-    # cmd /c redirection — avoids PS5.1 native-pipe stalls on some machines
-    $pyQ = '"' + $py + '"'
-    $blogQ = '"' + $blog + '"'
-    $cp = Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -PassThru `
-          -ArgumentList ('/d /c ' + $pyQ + ' -m alembic upgrade head >> ' + $blogQ + ' 2>&1')
-    if (-not $cp.WaitForExit(240000)) {
-      try { $cp.Kill() } catch {}
-      Log 'alembic timed out after 240s - see bootstrap.log'
-    }
-    $alembicRc = $cp.ExitCode
-    if ($alembicRc -eq 0) {
-      $au = if ($cfg.adminUser) { [string]$cfg.adminUser } else { 'admin' }
-      $ap = if ($cfg.adminPass) { [string]$cfg.adminPass } else { '' }
-      $fac = if ($cfg.facility) { [string]$cfg.facility } else { 'ENHN Facility' }
-      if (-not $ap) {
-        $chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'
-        $ap = -join (1..16 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
-        $ap | Set-Content (Join-Path $data 'admin-credentials.txt') -Encoding UTF8
-        Log 'admin password generated -> data\admin-credentials.txt'
-      }
-      Log "bootstrapping admin user '$au' ..."
-      $ba = '"' + $py + '" "' + (Join-Path $Root 'backend\scripts\bootstrap_admin.py') + '"' +
-            ' --username "' + $au + '" --password "' + $ap + '" --facility "' + $fac + '"'
-      $cp2 = Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -PassThru `
-             -ArgumentList ('/d /c ' + $ba + ' >> ' + $blogQ + ' 2>&1')
-      if (-not $cp2.WaitForExit(120000)) { try { $cp2.Kill() } catch {} }
-      $brc = $cp2.ExitCode
-      if ($brc -eq 0) { 'ok' | Set-Content $flag -Encoding ASCII; Log 'bootstrap complete' }
-      else { Log "bootstrap_admin failed rc=$brc - see bootstrap.log" }
-    } else { Log "alembic failed rc=$alembicRc - see bootstrap.log" }
-  } finally { Pop-Location }
+  $au = if ($cfg.adminUser) { [string]$cfg.adminUser } else { 'admin' }
+  $ap = if ($cfg.adminPass) { [string]$cfg.adminPass } else { '' }
+  $fac = if ($cfg.facility) { [string]$cfg.facility } else { 'ENHN Facility' }
+  if (-not $ap) {
+    $chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'
+    $ap = -join (1..16 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
+    $ap | Set-Content (Join-Path $data 'admin-credentials.txt') -Encoding UTF8
+    Log 'admin password generated -> data\admin-credentials.txt'
+  }
+  Log 'running migrations + admin bootstrap ...'
+  $mi = '/d /c ' + $pyQ + ' ' + $di + ' --migrate --bootstrap --username "' + $au +
+        '" --password "' + $ap + '" --facility "' + $fac + '" >> ' + $blogQ + ' 2>&1'
+  $cp2 = Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -PassThru `
+         -WorkingDirectory $beDir `
+         -ArgumentList $mi
+  if (-not $cp2.WaitForExit(900000)) {
+    try { $cp2.Kill() } catch {}
+    Log 'db-init timed out after 900s - see bootstrap.log'
+  } elseif ($cp2.ExitCode -eq 0) {
+    'ok' | Set-Content $flag -Encoding ASCII
+    Log 'bootstrap complete'
+  } else {
+    Log "db-init failed rc=$($cp2.ExitCode) - see bootstrap.log"
+  }
 }
 
 # ---------- api server ----------
